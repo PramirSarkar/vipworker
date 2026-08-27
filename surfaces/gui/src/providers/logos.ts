@@ -1,13 +1,15 @@
 // Provider logo registry (UX-DECISIONS §39): official brand marks for the onboarding
 // provider gallery. Most are vendored from the MIT-licensed lobe-icons set; BytePlus is
-// its official website mark, used with permission. All stay bundled like connector assets
-// (no CDN at runtime). Keys are /v1/providers names; unknown names get no mark (the gallery
-// falls back to a neutral monogram). PROVIDER_ORDER is the gallery order — recognition
-// first, long tail behind the scroll fold.
+// its official website mark, used with permission; DigitalOcean is vendored from the
+// MIT-licensed simple-icons set. All stay bundled like connector assets (no CDN at
+// runtime). Keys are /v1/providers names; unknown names get no mark (the gallery falls
+// back to a neutral monogram). PROVIDER_ORDER is the gallery order — recognition first,
+// long tail behind the scroll fold.
 
 import anthropic from "./logos/anthropic.svg";
 import openai from "./logos/openai.svg";
 import gemini from "./logos/gemini.svg";
+import digitalocean from "./logos/digitalocean.svg";
 import byteplus from "./logos/byteplus.svg";
 import volcengine from "./logos/volcengine.svg";
 import ollama from "./logos/ollama.svg";
@@ -32,6 +34,7 @@ export const PROVIDER_LOGOS: Record<string, string> = {
   // different billing (owner call 2026-08-21: no bare-letter monogram).
   "openai-codex": openai,
   gemini,
+  digitalocean,
   ark: byteplus,
   "ark-agent-plan-cn": volcengine,
   meta,
@@ -53,6 +56,7 @@ export const PROVIDER_LOGOS: Record<string, string> = {
 export const PROVIDER_ORDER = [
   "anthropic",
   "openai",
+  "digitalocean",
   "gemini",
   "ark",
   "ark-agent-plan-cn",

@@ -6,13 +6,14 @@ GUI, same `to_dict()` shape connectors use) and a `build(profile, secrets)` fact
 a `ProviderClient`. The `ProviderRouter` selects a descriptor by the `provider:` prefix of a
 model string and builds (and caches) its client from the matching SecretStore profile.
 
-Today: `openai` (the default — native models via the Responses API; an optional custom
-endpoint covering Azure OpenAI's `/openai/v1` and any OpenAI-compliant gateway keeps the
-Chat Completions path), `anthropic` (native Messages API via
-`AnthropicProvider`), `gemini` (native Google GenAI API via `GeminiProvider`), `bedrock`
-(models in the user's own AWS account — Claude natively, everything else via Converse),
-`vertex` (the user's own GCP project — Gemini and Claude natively, open-weight via the
-MaaS endpoint), and `ollama` (local, OpenAI-compatible `/v1`).
+Today: `openai` (native models via the Responses API; an optional custom endpoint covering
+Azure OpenAI's `/openai/v1` and any OpenAI-compliant gateway keeps the Chat Completions
+path), `digitalocean` (DigitalOcean's Gradient AI Platform, OpenAI-compatible serverless
+inference — its `deepseek-v4-pro` is the app's default model), `anthropic` (native Messages
+API via `AnthropicProvider`), `gemini` (native Google GenAI API via `GeminiProvider`),
+`bedrock` (models in the user's own AWS account — Claude natively, everything else via
+Converse), `vertex` (the user's own GCP project — Gemini and Claude natively, open-weight
+via the MaaS endpoint), and `ollama` (local, OpenAI-compatible `/v1`).
 """
 
 from __future__ import annotations
@@ -642,6 +643,16 @@ DESCRIPTORS: list[ProviderDescriptor] = [
         recommended_model="muse-spark-1.1",
         env_key="META_API_KEY",
         endpoint_help="Prefilled with the Meta Model API endpoint (public preview, US-only as of 2026-07).",
+    ),
+    # DigitalOcean's Gradient AI Platform: serverless inference over an OpenAI-compatible
+    # endpoint, hosting multiple labs' open-weight models behind one key (same shape as the
+    # resellers below). The default model (owner call, 2026-08-27).
+    _compat(
+        "digitalocean",
+        "DigitalOcean (Gradient AI)",
+        base_url="https://inference.do-ai.run/v1",
+        recommended_model="deepseek-v4-pro",
+        env_key="DIGITALOCEAN_API_KEY",
     ),
     # Resellers: many labs' models behind one key, using THEIR model namespaces (the curated
     # ids + display labels live in providers/matrix.py). TODO: add Groq here (+ its matrix

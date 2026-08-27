@@ -24,7 +24,8 @@ def test_new_flagships_in_matrix_with_labels():
 
 
 def test_flagships_are_the_defaults():
-    assert Config().model == "gpt-5.6-sol"
+    assert Config().model == "digitalocean:deepseek-v4-pro"
+    assert get_descriptor("digitalocean").recommended_model == "deepseek-v4-pro"
     assert get_descriptor("openai").recommended_model == "gpt-5.6-sol"
     assert get_descriptor("anthropic").recommended_model == "claude-fable-5"
 

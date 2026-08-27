@@ -29,7 +29,7 @@ DEFAULT_ALLOWED_COMMANDS: list[str] = []
 
 @dataclass
 class Config:
-    model: str = "gpt-5.6-sol"
+    model: str = "digitalocean:deepseek-v4-pro"
     mode: str = "interactive"
     max_iterations: int = 150
     allowed_commands: list[str] = field(

@@ -19,6 +19,9 @@ the id refresh.
 Resellers: Together + Fireworks + OpenRouter. TODO: add Groq entries here AND its
 descriptor in ``registry.py`` once the current provider surface is tested — deliberately
 deferred to bound how much needs verifying at once.
+
+DigitalOcean's Gradient AI Platform is a reseller-shaped provider too (one key, multiple
+labs' models) but keeps its own section since it also carries the app's default model.
 """
 
 from __future__ import annotations
@@ -173,6 +176,13 @@ MATRIX: dict[str, ModelEntry] = {
     "xai:grok-4.3": ModelEntry("Grok 4.3 · xAI", _AGENTIC, 256_000),
     "mistral:mistral-large-latest": ModelEntry(
         "Mistral Large · Mistral", _AGENTIC, 128_000
+    ),
+    # DigitalOcean Gradient AI Platform (serverless inference, owner call 2026-08-27):
+    # deepseek-v4-pro is the app's default model. Any other model DigitalOcean serves can
+    # still be reached by adding its slug as a custom model — this matrix entry just
+    # covers the curated default with a display label + capabilities.
+    "digitalocean:deepseek-v4-pro": ModelEntry(
+        "DeepSeek V4 Pro · DigitalOcean", _AGENTIC, 128_000
     ),
     # -- resellers (their model namespaces, verbatim) -----------------------------
     "together:thinkingmachines/Inkling": ModelEntry("Inkling · via Together"),
