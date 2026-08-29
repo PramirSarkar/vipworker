@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 from dataclasses import dataclass
 from typing import Optional
 
@@ -42,14 +43,26 @@ class ActionGatewaySession:
     actor_id: str
 
 
+_ACTOR_ID_MAX = 64
+_ACTOR_ID_BAD_CHAR = re.compile(r"[^A-Za-z0-9._-]")
+
+
 def actor_id_for_session(session_id: str) -> str:
     """Deterministic, server-generated actor id for one OpenWorker conversation.
 
     Never derived from model output or accepted from the client — the integration
     plan's actor-isolation requirement depends on this being a value only OpenWorker's
     own session manager controls.
+
+    Action Gateway requires ``^[A-Za-z0-9._-]{1,64}$`` — a `:` separator (the
+    original, more readable choice here) is rejected outright, failing every
+    session create with "actor_id must match ..." (owner-hit 2026-08-29). `-` is
+    allowed and just as unambiguous a separator; the id is also sanitized and
+    length-capped defensively, since nothing else in this codebase constrains
+    `session_id`'s charset today.
     """
-    return f"openworker:{session_id}"
+    raw = f"openworker-{session_id}"
+    return _ACTOR_ID_BAD_CHAR.sub("-", raw)[:_ACTOR_ID_MAX]
 
 
 def _create_sync(
