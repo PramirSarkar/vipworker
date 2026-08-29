@@ -124,11 +124,30 @@ def test_prepare_mcp_tools_creates_one_session_per_conversation(tmp_path, monkey
         "coworker.connectors.action_gateway.create_session", fake_create_session
     )
 
+    async def fake_fetch_catalog(token, session_id, actor_id, **kw):
+        # The real catalog endpoint — separate from tools/list — see
+        # connectors/action_gateway.py's module docstring.
+        return [
+            {
+                "name": "exa_web_search",
+                "description": "Search the web with Exa.",
+                "inputSchema": {"type": "object", "properties": {"query": {"type": "string"}}},
+            }
+        ]
+
+    monkeypatch.setattr(
+        "coworker.connectors.action_gateway.fetch_catalog", fake_fetch_catalog
+    )
+
     ensured = []
 
     async def fake_ensure(server):
         ensured.append(server.name)
-        return SimpleNamespace(tools=[_fake_tool("exa_web_search")])
+        # Real Action Gateway tools/list only ever returns the 3 meta-tools —
+        # irrelevant here anyway since a catalog was fetched (see above), which
+        # takes priority over conn.tools (build_action_tool_callables, not
+        # build_callables).
+        return SimpleNamespace(tools=[_fake_tool("action_search"), _fake_tool("action_invoke"), _fake_tool("action_code")])
 
     monkeypatch.setattr(manager.mcp, "ensure", fake_ensure)
 
@@ -148,10 +167,13 @@ def test_prepare_mcp_tools_creates_one_session_per_conversation(tmp_path, monkey
     assert ensured[0].startswith(f"{NAME}:") and ensured[1].startswith(f"{NAME}:")
 
     # ...but the tool name the MODEL sees is stable across sessions — the session
-    # id must never leak into model-visible context.
+    # id must never leak into model-visible context. Exactly one tool (from the
+    # catalog, not the 3 meta-tools conn.tools returned above), fail-closed.
+    assert len(tools_a) == len(tools_b) == 1
     name_a = tools_a[0].__aisuite_tool_metadata__.name
     name_b = tools_b[0].__aisuite_tool_metadata__.name
     assert name_a == name_b == "mcp__do-action-gateway__exa_web_search"
+    assert tools_a[0].__aisuite_tool_metadata__.requires_approval is True
 
 
 def test_prepare_mcp_tools_reuses_the_cached_session(tmp_path, monkeypatch):
@@ -174,6 +196,10 @@ def test_prepare_mcp_tools_reuses_the_cached_session(tmp_path, monkeypatch):
 
     monkeypatch.setattr(
         "coworker.connectors.action_gateway.create_session", fake_create_session
+    )
+    monkeypatch.setattr(
+        "coworker.connectors.action_gateway.fetch_catalog",
+        lambda token, session_id, actor_id, **kw: asyncio.sleep(0, result=[]),
     )
     monkeypatch.setattr(
         manager.mcp, "ensure", lambda server: asyncio.sleep(0, result=SimpleNamespace(tools=[]))
@@ -340,6 +366,41 @@ def test_toolbelt_only_still_produces_a_policy_rule(monkeypatch):
     assert captured["body"]["tools"] == ["toolbelt:search_toolbelt@1"]
 
 
+def test_toolbelt_field_already_containing_the_prefix_is_not_doubled(monkeypatch):
+    """Regression (owner-hit 2026-08-30, a real account): a user pasting the
+    fully-prefixed form ("toolbelt:jira-update@1") into the "Toolbelt reference"
+    field — every example they'd ever seen, including this integration's own
+    fields help text elsewhere, shows that form — must not produce
+    "toolbelt:toolbelt:jira-update@1", which the real API rejects outright
+    ("toolbelt reference ... has an invalid name")."""
+    import pytest
+
+    pytest.importorskip("pydo")
+    from pydo.operations._operations import SessionsOperations
+    from coworker.connectors.action_gateway import create_session
+
+    captured = {}
+
+    def fake_create(self, *, body, **kwargs):
+        captured["body"] = body
+        return {
+            "session": {"sessionUrn": "urn:ag:session:xyz2", "name": body["name"]},
+            "mcpUrl": "https://actions.do-ai.run/mcp/session/xyz2",
+        }
+
+    monkeypatch.setattr(SessionsOperations, "create", fake_create)
+
+    asyncio.run(
+        create_session(
+            "dop_v1_test", "openworker-s3", toolbelt="toolbelt:jira-update@1"
+        )
+    )
+    assert captured["body"]["tools"] == ["toolbelt:jira-update@1"]
+    assert captured["body"]["policy"]["rules"] == [
+        {"action": "allow", "tool": "toolbelt:jira-update@1"}
+    ]
+
+
 def test_delete_session_tears_down_its_action_gateway_session(tmp_path, monkeypatch):
     """Test Plan #15: deleting one OpenWorker conversation destroys only ITS
     Action Gateway session, not every session for the connector."""
@@ -356,3 +417,128 @@ def test_delete_session_tears_down_its_action_gateway_session(tmp_path, monkeypa
     manager.delete_session("s1")
     assert "s1" not in manager._mars_sessions
     assert "s2" in manager._mars_sessions
+
+
+# -- tool-catalog translation (owner request 2026-08-30) -----------------------
+# Action Gateway's actual MCP tools/list ALWAYS returns just action_search /
+# action_invoke / action_code, never a concrete tool like exa_web_search directly
+# (confirmed against a live account across plain tools, a toolbelt, and no
+# selection at all) — build_action_tool_callables translates a REAL catalog
+# (fetched separately, see fetch_catalog) into real per-tool OpenWorker
+# callables that hide the action_invoke indirection.
+
+
+async def test_build_action_tool_callables_produces_real_named_tools():
+    """Async test (pytest-asyncio, asyncio_mode=auto): the synthesized callable
+    bridges back to THIS running loop via run_coroutine_threadsafe, exactly like
+    build_callables' own _invoke (see test_mcp.py's test_bridge_invokes_session_on_loop)
+    — it must be invoked from a different thread (asyncio.to_thread), never
+    called directly on the loop that's meant to service it, or the blocking
+    `.result()` deadlocks against the very loop it's waiting on."""
+    from coworker.connectors.action_gateway import build_action_tool_callables
+
+    catalog = [
+        {
+            "name": "exa_web_search",
+            "description": "Search the web with Exa.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {"query": {"type": "string"}},
+                "required": ["query"],
+            },
+        },
+        {"name": "exa_web_fetch", "description": "Fetch a URL.", "inputSchema": {}},
+        {"description": "no name — must be skipped"},
+    ]
+    calls = []
+
+    async def call_async(tool, args):
+        calls.append((tool, args))
+        return '{"total_count":1,"success_count":1,"error_count":0,"results":[{"index":0,"tool":"exa_web_search","result":{"status":"succeeded","output":{"hits":3}}}]}'
+
+    loop = asyncio.get_running_loop()
+    fns = build_action_tool_callables(NAME, catalog, call_async, loop)
+    assert {fn.__name__ for fn in fns} == {
+        "mcp__do-action-gateway__exa_web_search",
+        "mcp__do-action-gateway__exa_web_fetch",
+    }
+    search = next(f for f in fns if "exa_web_search" in f.__name__)
+    assert search.__aisuite_tool_metadata__.requires_approval is True
+    assert search.__coworker_schema__["function"]["parameters"]["required"] == ["query"]
+
+    result = await asyncio.to_thread(search, query="DigitalOcean")
+    assert result == {"hits": 3}
+    # The real tool name is baked into the action_invoke envelope, never
+    # exposed as its own MCP tool name — this is the entire indirection
+    # the translation layer exists to hide from the model.
+    tool_called, envelope = calls[0]
+    assert tool_called == "action_invoke"
+    assert envelope["tools"] == [{"tool": "exa_web_search", "arguments": {"query": "DigitalOcean"}}]
+
+
+def test_unwrap_invoke_result_surfaces_a_per_tool_failure():
+    from coworker.connectors.action_gateway import _unwrap_invoke_result
+
+    # The exact failure shape confirmed against a live account (unknown tool).
+    envelope = (
+        '{"total_count":1,"success_count":0,"error_count":1,"results":['
+        '{"index":0,"tool":"nonexistent_tool_xyz","result":{"status":"failed",'
+        '"error":{"class":"not_found","message":"Requested tool was not found. '
+        'Verify the tool name and retry.","retriable":false}}}]}'
+    )
+    out = _unwrap_invoke_result(envelope, "nonexistent_tool_xyz")
+    assert out == {"error": "Requested tool was not found. Verify the tool name and retry."}
+
+    # A dict (structuredContent) is accepted just as well as the text-string form.
+    out2 = _unwrap_invoke_result(
+        {"results": [{"result": {"status": "succeeded", "output": "ok"}}]}, "x"
+    )
+    assert out2 == "ok"
+
+    # No results at all → a clear error, never a silent None.
+    assert _unwrap_invoke_result({"results": []}, "x") == {
+        "error": "Action Gateway invoke of 'x' returned no results"
+    }
+
+
+def test_fetch_catalog_hits_the_rest_endpoint_not_mcp(monkeypatch):
+    """Regression: the catalog can ONLY come from GET /tools with session/actor
+    identified by header — never from the session's MCP connection, which
+    always returns the 3 meta-tools regardless of scoping."""
+    import httpx
+
+    from coworker.connectors.action_gateway import fetch_catalog
+
+    captured = {}
+
+    class FakeResponse:
+        status_code = 200
+
+        def json(self):
+            return {"tools": [{"name": "exa_web_search"}]}
+
+    class FakeAsyncClient:
+        def __init__(self, *a, **kw):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return False
+
+        async def get(self, url, *, headers):
+            captured["url"] = url
+            captured["headers"] = headers
+            return FakeResponse()
+
+    monkeypatch.setattr(httpx, "AsyncClient", FakeAsyncClient)
+
+    out = asyncio.run(
+        fetch_catalog("dop_v1_x", "do:managed_agents_session:abc-123", "openworker-s1")
+    )
+    assert out == [{"name": "exa_web_search"}]
+    assert captured["url"].endswith("/tools")
+    assert captured["headers"]["X-Session-Id"] == "abc-123"  # urn prefix stripped
+    assert captured["headers"]["X-Actor-Id"] == "openworker-s1"
+    assert captured["headers"]["Authorization"] == "Bearer dop_v1_x"
