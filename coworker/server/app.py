@@ -1297,6 +1297,19 @@ def create_app(manager: SessionManager) -> FastAPI:
         asyncio.create_task(manager.mcp_connect_connector(name))
         return {"ok": True, "started": True}
 
+    @app.get("/v1/connectors/{name}/tools-preview")
+    async def connector_tools_preview(name: str) -> dict[str, Any]:
+        # Dynamic MCP-backed connectors (do-action-gateway) have no static
+        # pinned catalog to read off tool_defs.py — the only way to know what
+        # the current tools/toolbelt(s) configuration actually resolves to is
+        # to ask a live session, which is a real (if short-lived) network call.
+        from ..connectors.descriptors import get_descriptor
+
+        d = get_descriptor(name)
+        if d is None or not d.mcp_dynamic:
+            return {"ok": False, "error": f"{name} has no live tool preview"}
+        return await manager.action_gateway_preview_tools()
+
     @app.post("/v1/connectors/{name}/disconnect")
     async def connector_disconnect(name: str) -> dict[str, Any]:
         # Managed profiles: best-effort flip of the cloud metadata record first

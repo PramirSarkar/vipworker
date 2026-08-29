@@ -7,11 +7,13 @@ import {
   disallowUser,
   getSettings,
   getSubscriptions,
+  previewConnectorTools,
   removeModel,
   resolveUnauthorized,
   unsubscribeChannel,
   setDefaultModel,
   updateConnectorTools,
+  type ActionGatewayPreviewTool,
   type CloudStatus,
   type Connector,
   type Subscription,
@@ -426,21 +428,91 @@ export function AllowlistBlock({
   );
 }
 
+// No static per-tool catalog exists for a dynamic MCP connector (its vendor
+// endpoint is minted per session) — there's nothing to toggle. Instead, a
+// button asks a live (short-lived) session what the current tools/toolbelt(s)
+// configuration actually resolves to, so the user can SEE the effect of the
+// fields above rather than trust it blindly.
+function DynamicConnectorTools({ c }: { c: Connector }) {
+  const [state, setState] = useState<
+    | { status: "idle" }
+    | { status: "loading" }
+    | { status: "error"; error: string }
+    | { status: "unrestricted" }
+    | { status: "ok"; tools: ActionGatewayPreviewTool[] }
+  >({ status: "idle" });
+
+  const preview = async () => {
+    setState({ status: "loading" });
+    const res = await previewConnectorTools(c.name);
+    if (!res.ok) {
+      setState({ status: "error", error: res.error || "preview failed" });
+    } else if (res.unrestricted) {
+      setState({ status: "unrestricted" });
+    } else {
+      setState({ status: "ok", tools: res.tools || [] });
+    }
+  };
+
+  return (
+    <div className="border-t border-line px-3.5 py-3">
+      <div className="flex items-center justify-between gap-2 mb-2">
+        <div className={SEC_H}>Tools this connector has access to</div>
+        <button
+          className="text-[12px] px-2 py-0.5 rounded-md border border-line text-muted hover:text-ink shrink-0"
+          onClick={preview}
+          disabled={state.status === "loading"}
+        >
+          {state.status === "loading" ? "Checking…" : "Preview"}
+        </button>
+      </div>
+      {state.status === "idle" && (
+        <div className="text-[13px] text-muted">
+          Controlled by this connector's "Allowed tools" / "Toolbelt reference" fields
+          above (and your token's own access) — click Preview to see the actual
+          resolved list.
+        </div>
+      )}
+      {state.status === "error" && (
+        <div className="text-[13px] text-danger">{state.error}</div>
+      )}
+      {state.status === "unrestricted" && (
+        <div className="text-[13px] text-muted">
+          No tools or toolbelt configured — every tool your token's Action Gateway
+          access permits is available (too many to list here).
+        </div>
+      )}
+      {state.status === "ok" && state.tools.length === 0 && (
+        <div className="text-[13px] text-muted">
+          The configured tools/toolbelt(s) resolved to no tools — check the
+          references above.
+        </div>
+      )}
+      {state.status === "ok" && state.tools.length > 0 && (
+        <div className="space-y-1">
+          {state.tools.map((tool) => (
+            <div
+              key={tool.name}
+              className="text-[13px] px-2 py-1.5 rounded-lg border border-line bg-paper"
+            >
+              <div className="font-medium">{tool.name}</div>
+              {tool.description && (
+                <div className="text-[12px] text-muted">{tool.description}</div>
+              )}
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
 export function ConnectorTools({ c, onChanged }: { c: Connector; onChanged: () => void }) {
   const toggle = async (toolName: string, enabled: boolean) => {
     await updateConnectorTools(c.name, { [toolName]: enabled });
     onChanged();
   };
-  if (c.mcp_dynamic)
-    // No static per-tool catalog exists for a dynamic MCP connector (its vendor
-    // endpoint is minted per session) — per-tool toggles wouldn't do anything here.
-    // Tool selection lives in the connector's own fields (e.g. "Allowed tools").
-    return (
-      <div className="border-t border-line px-3.5 py-3 text-[13px] text-muted">
-        Tool selection is controlled by this connector's own fields above (and your
-        token's own access), not a per-tool toggle here.
-      </div>
-    );
+  if (c.mcp_dynamic) return <DynamicConnectorTools c={c} />;
   if (!c.tools?.length)
     return (
       <div className="border-t border-line px-3.5 py-3 text-[13px] text-muted">
