@@ -15,6 +15,13 @@ dependency (`pip install 'openworker[action-gateway]'`), following the same patt
 as the `boto3`-optional Bedrock provider. `Session.url` is the SDK's own resolved
 MCP endpoint, so this module never has to guess between the two endpoint shapes
 the guide itself shows inconsistently (`/mcp/session/<id>` vs `/mcp/<id>`).
+
+A pinned toolbelt reference is sent BOTH in the session's `tools=` selection and
+as an explicit `permissions.rules` entry — every example DigitalOcean documents
+using a toolbelt puts it in a rule; a plain individual tool name in `tools=` is
+confirmed working (owner-hit 2026-08-30: toolbelt-only via `tools=` alone
+produced a session with no usable tools, no error either), so this module no
+longer relies on `tools=` accepting a toolbelt reference on its own.
 """
 
 from __future__ import annotations
@@ -77,15 +84,28 @@ def _create_sync(
     from pydo.action_gateway import ActionGatewayClient
 
     selected = list(tools or [])
+    rules: list[dict] = []
     if toolbelt:
-        selected.append(f"toolbelt:{toolbelt}")
+        ref = f"toolbelt:{toolbelt}"
+        # Owner-hit 2026-08-30: a plain tool name in `tools=` works, a toolbelt
+        # reference there does not (no error either — the session is created but
+        # ends up with no usable tools). Every DigitalOcean-documented example that
+        # actually uses a toolbelt puts the reference in a permissions RULE, never
+        # in `tools=` alone — `SessionsOperations.create`'s docstring claims `tools=`
+        # also accepts "version-pinned toolbelt references", but that isn't backed
+        # by a single working example anywhere, so it's treated here as unconfirmed.
+        # Send both: the rule form matches the confirmed-working shape; keeping the
+        # entry in `tools=` too is harmless if unused and is kept in case that's
+        # what actually scopes the session's tool catalog rather than the policy.
+        selected.append(ref)
+        rules.append({"tool": ref, "action": "allow"})
     client = ActionGatewayClient(token=token, timeout=int(timeout))
     return client.session.create(
         actor_id=actor_id,
         # "allow" here + OpenWorker's own PermissionEngine as the approval gate is
         # the integration plan's Option A — avoids a remote approval handshake
         # OpenWorker has no protocol to resolve yet (the plan's Option B, deferred).
-        permissions={"default_action": default_policy},
+        permissions={"default_action": default_policy, "rules": rules},
         # None ("all tools") when the user left both fields blank — the selection
         # then relies entirely on whatever the token's own Action Gateway access
         # already permits, per the integration plan's two-independent-filters note.

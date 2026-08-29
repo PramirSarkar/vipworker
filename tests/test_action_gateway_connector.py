@@ -296,14 +296,48 @@ def test_create_and_destroy_session_use_the_real_pydo_sdk(monkeypatch):
     assert session.session_id == "urn:ag:session:abc123"
     assert session.mcp_url == "https://actions.do-ai.run/mcp/session/abc123"
     assert session.actor_id == "openworker-s1"
-    # default_action "allow" per Option A, and both the plain tool and the
-    # toolbelt ref land in the session's tool SELECTION, not just its policy.
-    assert captured["body"]["policy"] == {"defaultAction": "allow", "rules": []}
+    # The toolbelt ref lands in BOTH a permissions rule (the only shape ever shown
+    # working in DigitalOcean's own docs) and the tools= selection (harmless if
+    # unused there) — see the "owner-hit 2026-08-30" comment in action_gateway.py.
+    assert captured["body"]["policy"] == {
+        "defaultAction": "allow",
+        "rules": [{"action": "allow", "tool": "toolbelt:belt@1"}],
+    }
     assert set(captured["body"]["tools"]) == {"exa_web_search", "toolbelt:belt@1"}
     assert captured["body"]["actor_id"] == "openworker-s1"
 
     asyncio.run(destroy_session("dop_v1_test", session.session_id))
     assert captured["deleted"] == "urn:ag:session:abc123"
+
+
+def test_toolbelt_only_still_produces_a_policy_rule(monkeypatch):
+    """Regression (owner report 2026-08-30): "works with tool but not toolbelt" —
+    a session created with ONLY a toolbelt reference (no plain tool names) must
+    still carry an explicit permissions rule for it, not rely solely on `tools=`."""
+    import pytest
+
+    pytest.importorskip("pydo")
+    from pydo.operations._operations import SessionsOperations
+    from coworker.connectors.action_gateway import create_session
+
+    captured = {}
+
+    def fake_create(self, *, body, **kwargs):
+        captured["body"] = body
+        return {
+            "session": {"sessionUrn": "urn:ag:session:xyz", "name": body["name"]},
+            "mcpUrl": "https://actions.do-ai.run/mcp/session/xyz",
+        }
+
+    monkeypatch.setattr(SessionsOperations, "create", fake_create)
+
+    asyncio.run(
+        create_session("dop_v1_test", "openworker-s2", tools=None, toolbelt="search_toolbelt@1")
+    )
+    assert captured["body"]["policy"]["rules"] == [
+        {"action": "allow", "tool": "toolbelt:search_toolbelt@1"}
+    ]
+    assert captured["body"]["tools"] == ["toolbelt:search_toolbelt@1"]
 
 
 def test_delete_session_tears_down_its_action_gateway_session(tmp_path, monkeypatch):
