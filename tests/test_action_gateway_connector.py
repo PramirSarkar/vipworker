@@ -12,6 +12,7 @@ for jira/monday, so no live network is required.
 from __future__ import annotations
 
 import asyncio
+import re
 from types import SimpleNamespace
 
 from coworker.connectors.action_gateway import ActionGatewaySession, actor_id_for_session
@@ -39,6 +40,22 @@ def _connect(manager, *, tools="", toolbelt=""):
     return manager.connect_connector(
         NAME, {"token": "dop_v1_test", "tools": tools, "toolbelt": toolbelt}
     )
+
+
+_ACTOR_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+
+
+def test_actor_id_matches_the_real_action_gateway_constraint():
+    """Regression (owner-hit 2026-08-29): the original `openworker:<session_id>`
+    actor id used a `:` separator, which Action Gateway rejects outright —
+    `session create response missing session object: {'code': 3, 'message':
+    'actor_id must match ^[A-Za-z0-9._-]{1,64}$' ...}` — so every real session
+    create silently failed and no tools ever surfaced, no matter how the
+    connector was configured."""
+    for session_id in ["0b15513e-bbf", "s1", "weird/chars:here spaces"]:
+        actor_id = actor_id_for_session(session_id)
+        assert _ACTOR_ID_RE.match(actor_id), actor_id
+        assert len(actor_id) <= 64
 
 
 def test_descriptor_is_dynamic_not_static_mcp_url():
@@ -273,17 +290,17 @@ def test_create_and_destroy_session_use_the_real_pydo_sdk(monkeypatch):
 
     session = asyncio.run(
         create_session(
-            "dop_v1_test", "openworker:s1", tools=["exa_web_search"], toolbelt="belt@1"
+            "dop_v1_test", "openworker-s1", tools=["exa_web_search"], toolbelt="belt@1"
         )
     )
     assert session.session_id == "urn:ag:session:abc123"
     assert session.mcp_url == "https://actions.do-ai.run/mcp/session/abc123"
-    assert session.actor_id == "openworker:s1"
+    assert session.actor_id == "openworker-s1"
     # default_action "allow" per Option A, and both the plain tool and the
     # toolbelt ref land in the session's tool SELECTION, not just its policy.
     assert captured["body"]["policy"] == {"defaultAction": "allow", "rules": []}
     assert set(captured["body"]["tools"]) == {"exa_web_search", "toolbelt:belt@1"}
-    assert captured["body"]["actor_id"] == "openworker:s1"
+    assert captured["body"]["actor_id"] == "openworker-s1"
 
     asyncio.run(destroy_session("dop_v1_test", session.session_id))
     assert captured["deleted"] == "urn:ag:session:abc123"
