@@ -72,6 +72,13 @@ class ConnectorDescriptor:
     # A connector may carry BOTH mcp_url and manual fields (jira): the profile's
     # mode decides which tool set is live.
     mcp_url: str = ""
+    # Like `mcp_url`, but the vendor endpoint is minted PER SESSION at connect time
+    # (e.g. an actor-scoped Action Gateway session) rather than one fixed URL —
+    # there is no one-click OAuth path, so this only flips the same "backed" gating
+    # (effective-connectors check, fail-closed per-tool approval, hidden from the
+    # raw MCP tab) that `mcp_url` triggers elsewhere. The manual `fields` form is
+    # always how this connector is set up.
+    mcp_dynamic: bool = False
     # Experimental connectors are hidden unless the user enables them in settings, require an
     # explicit risk acknowledgment to connect, and ship in a separate package
     # (connectors/experimental/) that release builds exclude entirely.
@@ -109,6 +116,35 @@ def _validate_telegram(creds: dict) -> ValidationResult:
             True, identity="@" + str(data["result"].get("username", "bot"))
         )
     return ValidationResult(False, error=data.get("description") or "invalid bot token")
+
+
+def _validate_action_gateway(creds: dict) -> ValidationResult:
+    import httpx
+
+    token = (creds.get("token") or "").strip()
+    if not token:
+        return ValidationResult(False, error="a DigitalOcean API token is required")
+    # Checked against DigitalOcean's stable public account endpoint, not the Action
+    # Gateway's own control plane (whose exact REST shape isn't confirmed against a
+    # live service yet — see connectors/action_gateway.py) — any token valid enough
+    # to create an Action Gateway session must also pass this same account check.
+    try:
+        resp = httpx.get(
+            "https://api.digitalocean.com/v2/account",
+            headers={"Authorization": f"Bearer {token}"},
+            timeout=15,
+        )
+    except Exception as exc:
+        return ValidationResult(False, error=f"could not reach DigitalOcean: {exc}")
+    if resp.status_code == 401:
+        return ValidationResult(False, error="token rejected (401) — check the token")
+    if resp.status_code >= 400:
+        return ValidationResult(False, error=f"DigitalOcean API error: {resp.status_code}")
+    try:
+        email = (resp.json().get("account") or {}).get("email")
+    except ValueError:
+        email = None
+    return ValidationResult(True, identity=email or None)
 
 
 def _validate_email(creds: dict) -> ValidationResult:
@@ -1439,6 +1475,53 @@ DESCRIPTORS: list[ConnectorDescriptor] = [
         available=False,
         brand_color="#06ac38",
         logo="pagerduty",
+    ),
+    ConnectorDescriptor(
+        name="do-action-gateway",
+        title="DigitalOcean Action Gateway",
+        icon="⌁",
+        blurb="Cloud actions — web search/fetch and DigitalOcean resources — through "
+        "an isolated Action Gateway session, one per conversation.",
+        auth="api_token",
+        two_way=False,
+        brand_color="#0080FF",
+        logo="digitalocean",
+        aliases=("digitalocean", "mars", "action gateway", "cloud actions", "do"),
+        mcp_dynamic=True,
+        fields=[
+            Field(
+                "token",
+                "DigitalOcean API token",
+                secret=True,
+                help="Personal access token used to create Action Gateway sessions.",
+            ),
+            Field(
+                "tools",
+                "Allowed tools",
+                secret=False,
+                required=False,
+                help="Optional comma-separated allowlist that narrows further than "
+                "whatever the token's own Action Gateway policy already permits.",
+                placeholder="exa_web_search, exa_web_fetch",
+            ),
+            Field(
+                "toolbelt",
+                "Toolbelt reference",
+                secret=False,
+                required=False,
+                help="Optional pinned toolbelt, e.g. my-toolbelt@1.",
+            ),
+        ],
+        instructions=[
+            "Create a DigitalOcean API token with Action Gateway access and paste "
+            "it below.",
+            "Optionally list specific tools to allow, or a version-pinned toolbelt.",
+            "OpenWorker creates a fresh, isolated Action Gateway session per "
+            "conversation and keeps approval prompts local — no separate approval "
+            "flow to configure.",
+        ],
+        validate=_validate_action_gateway,
+        available=True,
     ),
 ]
 

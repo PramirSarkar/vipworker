@@ -26,6 +26,13 @@ _HTTP_TYPES = {"http", "https", "sse", "streamable-http", "streamable_http"}
 class MCPServerDef:
     name: str
     transport: str  # "stdio" | "http"
+    # Identity used for tool naming / approval-catalog lookups, when it must stay
+    # stable across sessions even though `name` (the MCPManager cache/connection
+    # key) is minted per-session — e.g. a dynamic connector like the DigitalOcean
+    # Action Gateway, where `name` embeds the OpenWorker session id so each session
+    # gets its own connection, but the model must see one stable tool name and the
+    # session id must never leak into its context. None → use `name` for both.
+    display_name: Optional[str] = None
     command: Optional[str] = None
     args: list[str] = field(default_factory=list)
     env: dict[str, str] = field(default_factory=dict)
