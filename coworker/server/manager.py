@@ -1389,25 +1389,23 @@ class SessionManager:
             actor_id_for_session,
             create_session,
             fetch_catalog,
+            parse_selection,
         )
 
         profile = self.secrets.get(f"{ACTION_GATEWAY_CONNECTOR}:default") or {}
         token = str(profile.get("token") or "").strip()
         if not token:
             raise ActionGatewayError("DigitalOcean Action Gateway is not connected")
-        tools = [
-            t.strip() for t in str(profile.get("tools") or "").split(",") if t.strip()
-        ]
-        toolbelt = str(profile.get("toolbelt") or "").strip() or None
+        tools, toolbelts = parse_selection(profile)
         actor_id = actor_id_for_session(session_id)
         session = self._mars_sessions.get(session_id)
         if session is None:
             session = await create_session(
-                token, actor_id, tools=tools or None, toolbelt=toolbelt
+                token, actor_id, tools=tools or None, toolbelts=toolbelts or None
             )
             self._mars_sessions[session_id] = session
         catalog = None
-        if tools or toolbelt:
+        if tools or toolbelts:
             catalog = await fetch_catalog(token, session.session_id, actor_id)
         server = MCPServerDef(
             name=f"{ACTION_GATEWAY_CONNECTOR}:{session_id}",
@@ -1441,6 +1439,56 @@ class SessionManager:
                 logger.warning(
                     "do-action-gateway: failed to destroy session %s", session.session_id
                 )
+
+    async def action_gateway_preview_tools(self) -> dict[str, Any]:
+        """Live preview of what the connector's current tools/toolbelt(s)
+        configuration actually resolves to — shown on the Connectors page
+        (UX request 2026-08-31): unlike jira/monday there is no static pinned
+        catalog to read off a TOOL_DEFS entry, since Action Gateway's real
+        tool list can only ever be asked for from a live session (see
+        connectors/action_gateway.py's module docstring). Mints a short-lived
+        session under a stable, non-conversation actor id purely to ask what
+        it would expose, then destroys it immediately — this never touches
+        `_mars_sessions` (that cache is for real OpenWorker conversations).
+        """
+        from ..connectors.action_gateway import (
+            ActionGatewayError,
+            create_session,
+            destroy_session,
+            fetch_catalog,
+            parse_selection,
+        )
+
+        profile = self.secrets.get(f"{ACTION_GATEWAY_CONNECTOR}:default") or {}
+        token = str(profile.get("token") or "").strip()
+        if not token:
+            return {"ok": False, "error": "DigitalOcean Action Gateway is not connected"}
+        tools, toolbelts = parse_selection(profile)
+        if not tools and not toolbelts:
+            # Nothing pinned — the token's own Action Gateway access is the only
+            # boundary, and that catalog can run into the thousands (see the
+            # module docstring); there is nothing bounded to preview.
+            return {"ok": True, "tools": [], "unrestricted": True}
+        actor_id = "openworker-preview"
+        session = None
+        try:
+            session = await create_session(
+                token, actor_id, tools=tools or None, toolbelts=toolbelts or None
+            )
+            catalog = await fetch_catalog(token, session.session_id, actor_id)
+        except ActionGatewayError as exc:
+            return {"ok": False, "error": str(exc)}
+        finally:
+            if session is not None:
+                await destroy_session(token, session.session_id)
+        return {
+            "ok": True,
+            "tools": [
+                {"name": t.get("name"), "description": t.get("description") or ""}
+                for t in catalog
+                if t.get("name")
+            ],
+        }
 
     def _should_notify_mcp_failure(self, name: str, error: str) -> bool:
         """True once per failure episode: the first session after `name` starts

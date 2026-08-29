@@ -58,6 +58,20 @@ def test_actor_id_matches_the_real_action_gateway_constraint():
         assert len(actor_id) <= 64
 
 
+def test_parse_selection_splits_comma_separated_tools_and_toolbelts():
+    from coworker.connectors.action_gateway import parse_selection
+
+    tools, toolbelts = parse_selection(
+        {"tools": " exa_web_search, exa_web_fetch ", "toolbelt": "jira-update@1,search_toolbelt@1"}
+    )
+    assert tools == ["exa_web_search", "exa_web_fetch"]
+    assert toolbelts == ["jira-update@1", "search_toolbelt@1"]
+
+    # Blank/missing fields parse to empty lists, never None or a crash.
+    assert parse_selection({}) == ([], [])
+    assert parse_selection({"tools": "", "toolbelt": "  "}) == ([], [])
+
+
 def test_descriptor_is_dynamic_not_static_mcp_url():
     d = get_descriptor(NAME)
     assert d is not None
@@ -113,8 +127,8 @@ def test_prepare_mcp_tools_creates_one_session_per_conversation(tmp_path, monkey
 
     created = []
 
-    async def fake_create_session(token, actor_id, *, tools=None, toolbelt=None, default_policy="allow"):
-        created.append({"token": token, "actor_id": actor_id, "tools": tools, "toolbelt": toolbelt})
+    async def fake_create_session(token, actor_id, *, tools=None, toolbelts=None, default_policy="allow"):
+        created.append({"token": token, "actor_id": actor_id, "tools": tools, "toolbelts": toolbelts})
         sid = f"sess-{len(created)}"
         return ActionGatewaySession(
             session_id=sid, mcp_url=f"https://actions.do-ai.run/mcp/session/{sid}", actor_id=actor_id
@@ -190,8 +204,8 @@ def test_prepare_mcp_tools_reuses_the_cached_session(tmp_path, monkeypatch):
 
     calls = []
 
-    async def fake_create_session(token, actor_id, *, tools=None, toolbelt=None, default_policy="allow"):
-        calls.append(toolbelt)
+    async def fake_create_session(token, actor_id, *, tools=None, toolbelts=None, default_policy="allow"):
+        calls.append(toolbelts)
         return ActionGatewaySession(session_id="s1", mcp_url="https://x/mcp/session/s1", actor_id=actor_id)
 
     monkeypatch.setattr(
@@ -211,7 +225,49 @@ def test_prepare_mcp_tools_reuses_the_cached_session(tmp_path, monkeypatch):
     # itself, kept on the manager across calls (not the engine-build short-circuit).
     asyncio.run(manager.prepare_mcp_tools("same-session"))
 
-    assert calls == ["my-toolbelt@1"]  # created once, reused the second time
+    assert calls == [["my-toolbelt@1"]]  # created once, reused the second time
+
+
+def test_comma_separated_tools_and_toolbelts_all_reach_create_session(tmp_path, monkeypatch):
+    """Regression (owner report 2026-08-31): the "Allowed tools" and "Toolbelt
+    reference" fields must each accept a comma-separated LIST, not just one
+    value — e.g. tools=`exa_web_search, exa_web_fetch` alongside
+    toolbelt=`jira-update@1, search_toolbelt@1` in the same session."""
+    _state(tmp_path, monkeypatch)
+    manager = SessionManager(data_dir=tmp_path / "data")
+    monkeypatch.setattr(get_descriptor(NAME), "validate", lambda creds: SimpleNamespace(
+        ok=True, identity=None, error=None
+    ))
+    _connect(
+        manager,
+        tools="exa_web_search, exa_web_fetch",
+        toolbelt="jira-update@1, search_toolbelt@1",
+    )
+    monkeypatch.setattr(manager, "effective_connectors", lambda sid, agent=None: {NAME})
+
+    captured = {}
+
+    async def fake_create_session(token, actor_id, *, tools=None, toolbelts=None, default_policy="allow"):
+        captured["tools"] = tools
+        captured["toolbelts"] = toolbelts
+        return ActionGatewaySession(session_id="s1", mcp_url="https://x/mcp/session/s1", actor_id=actor_id)
+
+    async def fake_fetch_catalog(token, session_id, actor_id, **kw):
+        return []
+
+    monkeypatch.setattr(
+        "coworker.connectors.action_gateway.create_session", fake_create_session
+    )
+    monkeypatch.setattr(
+        "coworker.connectors.action_gateway.fetch_catalog", fake_fetch_catalog
+    )
+    monkeypatch.setattr(
+        manager.mcp, "ensure", lambda server: asyncio.sleep(0, result=SimpleNamespace(tools=[]))
+    )
+
+    asyncio.run(manager.prepare_mcp_tools("s1"))
+    assert captured["tools"] == ["exa_web_search", "exa_web_fetch"]
+    assert captured["toolbelts"] == ["jira-update@1", "search_toolbelt@1"]
 
 
 def test_all_tools_fail_closed_pending_a_risk_catalog(tmp_path, monkeypatch):
@@ -316,7 +372,7 @@ def test_create_and_destroy_session_use_the_real_pydo_sdk(monkeypatch):
 
     session = asyncio.run(
         create_session(
-            "dop_v1_test", "openworker-s1", tools=["exa_web_search"], toolbelt="belt@1"
+            "dop_v1_test", "openworker-s1", tools=["exa_web_search"], toolbelts=["belt@1"]
         )
     )
     assert session.session_id == "urn:ag:session:abc123"
@@ -358,12 +414,54 @@ def test_toolbelt_only_still_produces_a_policy_rule(monkeypatch):
     monkeypatch.setattr(SessionsOperations, "create", fake_create)
 
     asyncio.run(
-        create_session("dop_v1_test", "openworker-s2", tools=None, toolbelt="search_toolbelt@1")
+        create_session("dop_v1_test", "openworker-s2", tools=None, toolbelts=["search_toolbelt@1"])
     )
     assert captured["body"]["policy"]["rules"] == [
         {"action": "allow", "tool": "toolbelt:search_toolbelt@1"}
     ]
     assert captured["body"]["tools"] == ["toolbelt:search_toolbelt@1"]
+
+
+def test_multiple_tools_and_multiple_toolbelts_all_land_in_one_session(monkeypatch):
+    """Regression (owner report 2026-08-31): configuring more than one toolbelt
+    (e.g. jira-update@1 AND search_toolbelt@1) silently dropped everything past
+    the first — toolbelt was a single str, not a list. Every tool and every
+    toolbelt the user configures must all land in the same session."""
+    import pytest
+
+    pytest.importorskip("pydo")
+    from pydo.operations._operations import SessionsOperations
+    from coworker.connectors.action_gateway import create_session
+
+    captured = {}
+
+    def fake_create(self, *, body, **kwargs):
+        captured["body"] = body
+        return {
+            "session": {"sessionUrn": "urn:ag:session:multi", "name": body["name"]},
+            "mcpUrl": "https://actions.do-ai.run/mcp/session/multi",
+        }
+
+    monkeypatch.setattr(SessionsOperations, "create", fake_create)
+
+    asyncio.run(
+        create_session(
+            "dop_v1_test",
+            "openworker-s4",
+            tools=["exa_web_search", "exa_web_fetch"],
+            toolbelts=["jira-update@1", "search_toolbelt@1"],
+        )
+    )
+    assert set(captured["body"]["tools"]) == {
+        "exa_web_search",
+        "exa_web_fetch",
+        "toolbelt:jira-update@1",
+        "toolbelt:search_toolbelt@1",
+    }
+    assert {r["tool"] for r in captured["body"]["policy"]["rules"]} == {
+        "toolbelt:jira-update@1",
+        "toolbelt:search_toolbelt@1",
+    }
 
 
 def test_toolbelt_field_already_containing_the_prefix_is_not_doubled(monkeypatch):
@@ -392,7 +490,7 @@ def test_toolbelt_field_already_containing_the_prefix_is_not_doubled(monkeypatch
 
     asyncio.run(
         create_session(
-            "dop_v1_test", "openworker-s3", toolbelt="toolbelt:jira-update@1"
+            "dop_v1_test", "openworker-s3", toolbelts=["toolbelt:jira-update@1"]
         )
     )
     assert captured["body"]["tools"] == ["toolbelt:jira-update@1"]

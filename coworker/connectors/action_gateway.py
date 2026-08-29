@@ -89,12 +89,34 @@ def actor_id_for_session(session_id: str) -> str:
     return _ACTOR_ID_BAD_CHAR.sub("-", raw)[:_ACTOR_ID_MAX]
 
 
+def _split_csv(value: Any) -> list[str]:
+    return [v.strip() for v in str(value or "").split(",") if v.strip()]
+
+
+def parse_selection(profile: dict) -> tuple[list[str], list[str]]:
+    """Parse the connector profile's "tools" and "toolbelt" fields — each a
+    comma-separated list, so a user can configure several of either kind, e.g.
+    tools=`exa_web_search, exa_web_fetch` alongside toolbelt=`jira-update@1,
+    search_toolbelt@1` — into `(tools, toolbelts)`."""
+    return _split_csv(profile.get("tools")), _split_csv(profile.get("toolbelt"))
+
+
+def _normalize_toolbelt_ref(toolbelt: str) -> str:
+    """A user pasting from an example (including this integration's own PR
+    descriptions) very plausibly types the already-prefixed form
+    ("toolbelt:my-belt@1") into a field documented as taking the bare name —
+    strip a leading prefix defensively so it's never doubled into an invalid
+    "toolbelt:toolbelt:my-belt@1" (owner-hit 2026-08-30, a real account:
+    "toolbelt reference ... has an invalid name")."""
+    return f"toolbelt:{toolbelt.removeprefix('toolbelt:')}"
+
+
 def _create_sync(
     token: str,
     actor_id: str,
     *,
     tools: Optional[list[str]],
-    toolbelt: Optional[str],
+    toolbelts: Optional[list[str]],
     default_policy: str,
     timeout: float,
 ):
@@ -102,15 +124,10 @@ def _create_sync(
 
     selected = list(tools or [])
     rules: list[dict] = []
-    if toolbelt:
-        # A user pasting from an example (including this integration's own PR
-        # descriptions) very plausibly types the already-prefixed form
-        # ("toolbelt:my-belt@1") into a field documented as taking the bare
-        # name — strip a leading prefix defensively so it's never doubled into
-        # an invalid "toolbelt:toolbelt:my-belt@1" (owner-hit 2026-08-30, a
-        # real account: "toolbelt reference ... has an invalid name").
-        bare = toolbelt.removeprefix("toolbelt:")
-        ref = f"toolbelt:{bare}"
+    for toolbelt in toolbelts or []:
+        if not toolbelt:
+            continue
+        ref = _normalize_toolbelt_ref(toolbelt)
         # Owner-hit 2026-08-30: a plain tool name in `tools=` works, a toolbelt
         # reference there does not (no error either — the session is created but
         # ends up with no usable tools). Every DigitalOcean-documented example that
@@ -130,7 +147,7 @@ def _create_sync(
         # the integration plan's Option A — avoids a remote approval handshake
         # OpenWorker has no protocol to resolve yet (the plan's Option B, deferred).
         permissions={"default_action": default_policy, "rules": rules},
-        # None ("all tools") when the user left both fields blank — the selection
+        # None ("all tools") when the user left every field blank — the selection
         # then relies entirely on whatever the token's own Action Gateway access
         # already permits, per the integration plan's two-independent-filters note.
         tools=selected or None,
@@ -142,18 +159,24 @@ async def create_session(
     actor_id: str,
     *,
     tools: Optional[list[str]] = None,
-    toolbelt: Optional[str] = None,
+    toolbelts: Optional[list[str]] = None,
     default_policy: str = "allow",
     timeout: float = 20.0,
 ) -> ActionGatewaySession:
-    """Create an actor-scoped Action Gateway session and return its MCP endpoint."""
+    """Create an actor-scoped Action Gateway session and return its MCP endpoint.
+
+    `tools` and `toolbelts` are each a LIST — every tool name and every
+    version-pinned toolbelt reference the caller wants is included; there is
+    no cap here of one toolbelt or one tool (owner-hit 2026-08-31: a user
+    reasonably expects to combine several tools AND several toolbelts, e.g.
+    `jira-update@1` alongside `search_toolbelt@1`, in one session)."""
     try:
         session = await asyncio.to_thread(
             _create_sync,
             token,
             actor_id,
             tools=tools,
-            toolbelt=toolbelt,
+            toolbelts=toolbelts,
             default_policy=default_policy,
             timeout=timeout,
         )

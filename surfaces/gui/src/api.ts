@@ -799,6 +799,27 @@ export async function updateConnectorTools(
   return res.json();
 }
 
+export interface ActionGatewayPreviewTool {
+  name: string;
+  description: string;
+}
+
+// Live preview of what a dynamic MCP-backed connector's tools/toolbelt(s)
+// configuration actually resolves to (do-action-gateway only) — a real,
+// short-lived network call, since there's no static pinned catalog to read
+// off tool_defs.py the way jira/monday have.
+export async function previewConnectorTools(name: string): Promise<{
+  ok: boolean;
+  error?: string;
+  tools?: ActionGatewayPreviewTool[];
+  unrestricted?: boolean;
+}> {
+  const res = await fetch(
+    `${httpBase()}/v1/connectors/${encodeURIComponent(name)}/tools-preview`,
+  );
+  return res.json();
+}
+
 export interface AuditEvent {
   id: number;
   timestamp: string;
