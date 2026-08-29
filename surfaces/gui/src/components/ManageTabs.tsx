@@ -431,6 +431,16 @@ export function ConnectorTools({ c, onChanged }: { c: Connector; onChanged: () =
     await updateConnectorTools(c.name, { [toolName]: enabled });
     onChanged();
   };
+  if (c.mcp_dynamic)
+    // No static per-tool catalog exists for a dynamic MCP connector (its vendor
+    // endpoint is minted per session) — per-tool toggles wouldn't do anything here.
+    // Tool selection lives in the connector's own fields (e.g. "Allowed tools").
+    return (
+      <div className="border-t border-line px-3.5 py-3 text-[13px] text-muted">
+        Tool selection is controlled by this connector's own fields above (and your
+        token's own access), not a per-tool toggle here.
+      </div>
+    );
   if (!c.tools?.length)
     return (
       <div className="border-t border-line px-3.5 py-3 text-[13px] text-muted">

@@ -86,6 +86,11 @@ def connector_list(secrets: SecretStore) -> list[dict[str, Any]]:
             # MCP-backed one-click (vendor-hosted MCP server + local OAuth) —
             # distinct from `managed` (broker OAuth): no cloud sign-in needed.
             "mcp": bool(d.mcp_url),
+            # Dynamic MCP-backed (do-action-gateway): the vendor endpoint is minted
+            # per session, so there's no static pinned tool catalog to toggle —
+            # the GUI shows the connector's own tool-selection fields instead of
+            # the per-tool "Tools exposed to OpenWorker" panel.
+            "mcp_dynamic": d.mcp_dynamic,
             "fields": [f.to_dict() for f in d.fields],
             "instructions": d.instructions,
             "connected": connected,
