@@ -54,6 +54,10 @@ ABOUT: dict[str, str] = {
     "asana": "Keep up with your Asana work — search and read tasks and "
     "projects, create tasks, and comment. Connects with a personal access "
     "token from the Asana developer console.",
+    "do-action-gateway": "Cloud actions — web search/fetch and DigitalOcean "
+    "resources — through DigitalOcean's Action Gateway. OpenWorker opens a fresh, "
+    "isolated Action Gateway session for each conversation, and every action still "
+    "asks for your approval here first.",
 }
 
 # What connecting actually grants, as short honest bullets. Write powers always
@@ -201,6 +205,14 @@ ACCESS: dict[str, list[str]] = {
     ],
     "hunter": [
         "Finds and verifies email addresses, using your Hunter quota.",
+    ],
+    "do-action-gateway": [
+        "Runs the tools allowed by your token's Action Gateway policy (and the "
+        "optional allowlist you set here) — web search/fetch and DigitalOcean "
+        "resource actions, depending on what your token permits.",
+        "Every call still asks for your approval before it runs.",
+        "Each conversation gets its own isolated Action Gateway session — one "
+        "conversation never sees another's session or credentials.",
     ],
 }
 

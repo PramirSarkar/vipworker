@@ -64,8 +64,11 @@ def build_callables(
 ) -> list[Callable[..., Any]]:
     """Wrap a server's (filtered) MCP tools as registry-ready callables."""
     callables: list[Callable[..., Any]] = []
+    # getattr, not server.display_name: some call sites still pass a lightweight
+    # stand-in for MCPServerDef (fakes in tests, older callers) without the field.
+    identity = getattr(server, "display_name", None) or server.name
     for mcp_tool in _filtered(mcp_tools, server):
-        name = tool_name(server.name, mcp_tool.name)
+        name = tool_name(identity, mcp_tool.name)
         remote = mcp_tool.name
 
         def _invoke(_remote: str = remote, **kwargs: Any) -> Any:
@@ -76,14 +79,13 @@ def build_callables(
         # try to derive a schema from this `**kwargs` wrapper): the registry reads both attrs.
         _invoke.__name__ = name
         _invoke.__doc__ = (
-            getattr(mcp_tool, "description", None)
-            or f"MCP tool {remote} from {server.name}"
+            getattr(mcp_tool, "description", None) or f"MCP tool {remote} from {identity}"
         )
         _invoke.__aisuite_tool_metadata__ = ai.ToolMetadata(
             name=name,
             category="mcp",
             risk_level="medium",
-            capabilities=[server.name],
+            capabilities=[identity],
             requires_approval=server.requires_approval,
         )
         _invoke.__coworker_schema__ = _openai_schema(name, mcp_tool)

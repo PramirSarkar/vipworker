@@ -48,6 +48,9 @@ messaging = ["python-telegram-bot>=21", "slack-bolt>=1.18", "aiohttp>=3.9"]
 browser = ["playwright>=1.44"]
 # AWS Bedrock provider (lazy-imported; desktop builds bundle it, pip users opt in).
 bedrock = ["boto3>=1.34"]
+# DigitalOcean Action Gateway connector (lazy-imported; control-plane session
+# create/destroy only — tool discovery/calls run over standard MCP, no SDK needed).
+action-gateway = ["pydo>=0.39.0b2"]
 
 [project.scripts]
 openworker = "coworker.cli:main"

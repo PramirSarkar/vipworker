@@ -56,6 +56,7 @@ from ..connectors import (
     slack_split,
     update_connector_tools,
 )
+from ..connectors.action_gateway import CONNECTOR_NAME as ACTION_GATEWAY_CONNECTOR
 from ..connectors.browser_automation import (
     browser_close_session,
     browser_state,
@@ -64,6 +65,7 @@ from ..connectors.browser_automation import (
 from ..connectors.parked import ParkedStore
 from ..mcp import (
     MCPManager,
+    MCPServerDef,
     build_callables,
     delete_global_server,
     load_mcp_servers,
@@ -243,6 +245,11 @@ class SessionManager:
         # feeds list_mcp's status so the GUI can show "authorizing…" and failures.
         self._mcp_authorizing: set[str] = set()
         self._mcp_errors: dict[str, str] = {}
+        # DigitalOcean Action Gateway: one control-plane session per OpenWorker
+        # session_id (values are `ActionGatewaySession`), minted on first use and
+        # torn down when the session is deleted (see _action_gateway_server_for
+        # / _forget_action_gateway_session).
+        self._mars_sessions: dict[str, Any] = {}
         # ChatGPT-subscription provider sign-in in flight / its last error — feeds
         # the providers list + status route so the GUI can show "authorizing…".
         self._codex_authorizing = False
@@ -1237,7 +1244,16 @@ class SessionManager:
                 # explicit connect in Settings/Connectors.
                 continue
             descriptor = get_descriptor(server.name)
-            backed = descriptor is not None and bool(descriptor.mcp_url)
+            backed = descriptor is not None and (
+                bool(descriptor.mcp_url) or descriptor.mcp_dynamic
+            )
+            # Bookkeeping identity (errors/notices/dedupe) — stays the stable
+            # connector name even for a dynamic connector whose `server.name` gets
+            # rewritten below to a per-session connection key, so a per-session
+            # identity never leaks into the persisted "this server is broken"
+            # notice state (that dict would otherwise grow one entry per session,
+            # forever, for a connector like the Action Gateway).
+            book_key = server.name
             if backed:
                 # Connector-backed server: obey the same gates as connector tools —
                 # the session's effective connector set and the per-tool toggles.
@@ -1247,32 +1263,39 @@ class SessionManager:
                     effective = self.effective_connectors(session_id, agent)
                 if server.name not in effective:
                     continue
-                prefix = f"mcp__{server.name}__"
-                server.include_tools = [
-                    t.name.removeprefix(prefix)
-                    for t in mcp_tool_defs(server.name)
-                    if tool_enabled(self.secrets, server.name, t.name)
-                ]
+                if not descriptor.mcp_dynamic:
+                    prefix = f"mcp__{server.name}__"
+                    server.include_tools = [
+                        t.name.removeprefix(prefix)
+                        for t in mcp_tool_defs(server.name)
+                        if tool_enabled(self.secrets, server.name, t.name)
+                    ]
+                # else: no static pinned catalog exists for a dynamic connector —
+                # the Action Gateway session itself carries the tool selection
+                # (see _action_gateway_server_for), so include_tools is left as
+                # whatever the seeded config already says (None = unrestricted).
             elif persona_mcp is not None and server.name not in persona_mcp:
                 # Raw servers outside the persona's declared scope stay off its sessions.
                 continue
             try:
+                if descriptor is not None and descriptor.mcp_dynamic:
+                    server = await self._action_gateway_server_for(session_id, server)
                 conn = await self.mcp.ensure(server)
-                self._mcp_errors.pop(server.name, None)
+                self._mcp_errors.pop(book_key, None)
                 # Recovery resets the notice dedupe: if this server breaks again
                 # later, the next session gets a fresh transcript notice.
-                self._clear_mcp_notified(server.name)
+                self._clear_mcp_notified(book_key)
             except Exception as exc:
                 if mcp_oauth.is_auth_required(exc):
                     # Stored tokens no longer refresh (vendor rotated/expired
                     # them) — the non-interactive connect refused to open a
                     # browser. Record it so the MCP page shows WHY the server is
                     # dark; the session just runs without its tools.
-                    self._mcp_errors[server.name] = (
+                    self._mcp_errors[book_key] = (
                         "sign-in required — reconnect this server from its page"
                     )
                     logger.info(
-                        "mcp %s needs re-auth; skipped for this session", server.name
+                        "mcp %s needs re-auth; skipped for this session", book_key
                     )
                 else:
                     # Bad command / crashed child / unreachable url — the session
@@ -1283,9 +1306,9 @@ class SessionManager:
                     tail = self.mcp.last_stderr(server.name)
                     if tail:
                         msg = f"{msg} — {tail}"
-                    self._mcp_errors[server.name] = msg[:500]
+                    self._mcp_errors[book_key] = msg[:500]
                     logger.warning(
-                        "mcp %s failed to connect: %s", server.name, msg[:500]
+                        "mcp %s failed to connect: %s", book_key, msg[:500]
                     )
                 # Transcript notice on state CHANGE, not state (owner ruling
                 # 2026-08-21): a continuously-broken server stamps only the first
@@ -1293,12 +1316,12 @@ class SessionManager:
                 # page carries the standing error. Personas that DECLARE the server
                 # in their manifest keep the every-session notice: for them the
                 # missing tools are material every time (the 2026-08-20 drill case).
-                declared = persona_mcp is not None and server.name in persona_mcp
+                declared = persona_mcp is not None and book_key in persona_mcp
                 if declared or self._should_notify_mcp_failure(
-                    server.name, self._mcp_errors.get(server.name, "")
+                    book_key, self._mcp_errors.get(book_key, "")
                 ):
                     self._mcp_session_failures.setdefault(session_id, []).append(
-                        server.name
+                        book_key
                     )
                 continue
             callables = build_callables(
@@ -1317,6 +1340,76 @@ class SessionManager:
                     )
             out.extend(callables)
         return out
+
+    async def _action_gateway_server_for(
+        self, session_id: str, base: MCPServerDef
+    ) -> MCPServerDef:
+        """Mint (or reuse) this OpenWorker session's own actor-scoped Action Gateway
+        session, and return an MCPServerDef pointed at its per-session MCP endpoint.
+
+        `base.name` stays the stable connector name ("do-action-gateway") for every
+        OTHER purpose (descriptor lookup, effective-connectors gating, `include_tools`
+        already resolved by the caller) — only the returned def's `name` is rewritten,
+        to a per-session key, so MCPManager caches one live connection PER SESSION
+        instead of reusing one session/actor across every OpenWorker conversation
+        (the critical lifecycle issue the integration plan calls out). `display_name`
+        keeps tool naming and the approval-catalog lookup on the stable name, so the
+        session id itself never reaches the model.
+        """
+        from ..connectors.action_gateway import (
+            ActionGatewayError,
+            actor_id_for_session,
+            create_session,
+        )
+
+        profile = self.secrets.get(f"{ACTION_GATEWAY_CONNECTOR}:default") or {}
+        token = str(profile.get("token") or "").strip()
+        if not token:
+            raise ActionGatewayError("DigitalOcean Action Gateway is not connected")
+        session = self._mars_sessions.get(session_id)
+        if session is None:
+            tools = [
+                t.strip() for t in str(profile.get("tools") or "").split(",") if t.strip()
+            ]
+            toolbelt = str(profile.get("toolbelt") or "").strip() or None
+            session = await create_session(
+                token,
+                actor_id_for_session(session_id),
+                tools=tools or None,
+                toolbelt=toolbelt,
+            )
+            self._mars_sessions[session_id] = session
+        return MCPServerDef(
+            name=f"{ACTION_GATEWAY_CONNECTOR}:{session_id}",
+            display_name=ACTION_GATEWAY_CONNECTOR,
+            transport="http",
+            url=session.mcp_url,
+            headers={"Authorization": f"Bearer {token}"},
+            enabled=True,
+            include_tools=base.include_tools,
+            requires_approval=False,
+        )
+
+    async def _forget_action_gateway_session(self, session_id: str) -> None:
+        """Best-effort teardown of one OpenWorker session's Action Gateway session,
+        called from delete_session — never blocks/fails the OpenWorker deletion."""
+        from ..connectors.action_gateway import destroy_session
+
+        session = self._mars_sessions.pop(session_id, None)
+        if session is None:
+            return
+        conn = self.mcp._conns.get(f"{ACTION_GATEWAY_CONNECTOR}:{session_id}")
+        if conn is not None:
+            conn.shutdown.set()
+        profile = self.secrets.get(f"{ACTION_GATEWAY_CONNECTOR}:default") or {}
+        token = str(profile.get("token") or "").strip()
+        if token:
+            try:
+                await destroy_session(token, session.session_id)
+            except Exception:
+                logger.warning(
+                    "do-action-gateway: failed to destroy session %s", session.session_id
+                )
 
     def _should_notify_mcp_failure(self, name: str, error: str) -> bool:
         """True once per failure episode: the first session after `name` starts
@@ -1352,7 +1445,7 @@ class SessionManager:
         out = []
         for name, raw in read_global().items():
             d = get_descriptor(name)
-            if d is not None and d.mcp_url:
+            if d is not None and (d.mcp_url or d.mcp_dynamic):
                 # Connector-backed server: surfaced on the Connectors page (its
                 # connect/disconnect lifecycle lives there), not in the MCP tab.
                 continue
@@ -1618,7 +1711,22 @@ class SessionManager:
         self, name: str, fields: dict[str, Any], *, acknowledged: bool = False
     ) -> dict[str, Any]:
         # validates the token by a live API call (sync httpx) — run off the event loop
-        return connect_connector(self.secrets, name, fields, acknowledged=acknowledged)
+        result = connect_connector(self.secrets, name, fields, acknowledged=acknowledged)
+        if result.get("ok"):
+            from ..connectors.descriptors import get_descriptor as _get_descriptor
+
+            d = _get_descriptor(name)
+            if d is not None and d.mcp_dynamic:
+                # Seed a placeholder global entry so prepare_mcp_tools' loop over
+                # load_mcp_servers picks this connector up (the real per-session
+                # url/headers are minted lazily — see _action_gateway_server_for —
+                # this "url" is never actually dialed).
+                put_global_server(
+                    name, {"url": "pending", "requires_approval": False, "enabled": True}
+                )
+                profile = self.secrets.get(f"{name}:default") or {}
+                self.secrets.put(f"{name}:default", {**profile, "mode": "mcp"})
+        return result
 
     def set_experimental_connectors(self, value: bool) -> dict[str, Any]:
         return set_experimental_enabled(self.secrets, value)
@@ -1628,6 +1736,18 @@ class SessionManager:
         conn = self.mcp._conns.get(name)
         if conn is not None:
             conn.shutdown.set()
+        if name == ACTION_GATEWAY_CONNECTOR:
+            # Drop every per-session connection too (server.name embeds session_id —
+            # the bare `name` lookup above only ever catches the never-dialed
+            # placeholder). Remote-side session revocation is a documented
+            # follow-up; the DigitalOcean-side sessions still expire on their own
+            # TTL once the token backing them is gone.
+            for session_id in list(self._mars_sessions):
+                live = self.mcp._conns.get(f"{ACTION_GATEWAY_CONNECTOR}:{session_id}")
+                if live is not None:
+                    live.shutdown.set()
+            self._mars_sessions.clear()
+            delete_global_server(name)
         return disconnect_connector(self.secrets, name)
 
     def update_connector_tools(
@@ -5487,6 +5607,14 @@ class SessionManager:
                 engine.request_interrupt()
             except Exception:
                 pass
+        if session_id in self._mars_sessions:
+            # Best-effort remote teardown; never let it block/fail the delete.
+            if self._loop is not None:
+                asyncio.run_coroutine_threadsafe(
+                    self._forget_action_gateway_session(session_id), self._loop
+                )
+            else:
+                self._mars_sessions.pop(session_id, None)
         record = self.session_store.load(session_id)
         ok = self.session_store.delete(session_id)
         # Deleting a session is the one implicit unsubscribe (otherwise subscriptions are permanent).
