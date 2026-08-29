@@ -1277,9 +1277,12 @@ class SessionManager:
             elif persona_mcp is not None and server.name not in persona_mcp:
                 # Raw servers outside the persona's declared scope stay off its sessions.
                 continue
+            action_gateway_catalog: Optional[list[dict]] = None
             try:
                 if descriptor is not None and descriptor.mcp_dynamic:
-                    server = await self._action_gateway_server_for(session_id, server)
+                    server, action_gateway_catalog = await self._action_gateway_server_for(
+                        session_id, server
+                    )
                 conn = await self.mcp.ensure(server)
                 self._mcp_errors.pop(book_key, None)
                 # Recovery resets the notice dedupe: if this server breaks again
@@ -1324,12 +1327,27 @@ class SessionManager:
                         book_key
                     )
                 continue
-            callables = build_callables(
-                server,
-                conn.tools,
-                lambda tool, args, name=server.name: self.mcp.call(name, tool, args),
-                loop,
-            )
+            if action_gateway_catalog is not None:
+                # A real, bounded tool selection was configured — synthesize one
+                # OpenWorker tool per REAL catalog tool instead of the generic
+                # wrap-whatever-tools/list-returns path: Action Gateway's actual
+                # MCP tools/list always returns just the three meta-tools, never
+                # the concrete ones (see connectors/action_gateway.py).
+                from ..connectors.action_gateway import build_action_tool_callables
+
+                callables = build_action_tool_callables(
+                    server.display_name or server.name,
+                    action_gateway_catalog,
+                    lambda tool, args, name=server.name: self.mcp.call(name, tool, args),
+                    loop,
+                )
+            else:
+                callables = build_callables(
+                    server,
+                    conn.tools,
+                    lambda tool, args, name=server.name: self.mcp.call(name, tool, args),
+                    loop,
+                )
             if backed:
                 # Per-tool approval from the pinned read/write classification
                 # (server-level requires_approval is off for backed servers);
@@ -1343,9 +1361,10 @@ class SessionManager:
 
     async def _action_gateway_server_for(
         self, session_id: str, base: MCPServerDef
-    ) -> MCPServerDef:
+    ) -> tuple[MCPServerDef, Optional[list[dict]]]:
         """Mint (or reuse) this OpenWorker session's own actor-scoped Action Gateway
-        session, and return an MCPServerDef pointed at its per-session MCP endpoint.
+        session, and return an MCPServerDef pointed at its per-session MCP endpoint,
+        plus the session's REAL tool catalog (or None) — see the second return value.
 
         `base.name` stays the stable connector name ("do-action-gateway") for every
         OTHER purpose (descriptor lookup, effective-connectors gating, `include_tools`
@@ -1355,31 +1374,42 @@ class SessionManager:
         (the critical lifecycle issue the integration plan calls out). `display_name`
         keeps tool naming and the approval-catalog lookup on the stable name, so the
         session id itself never reaches the model.
+
+        The second return value is the session's real tool catalog (see
+        connectors/action_gateway.py's module docstring for why the generic MCP
+        connection alone can never see it) — populated only when the user actually
+        configured a tool/toolbelt selection, so `prepare_mcp_tools` can synthesize
+        real per-tool callables instead of the bare meta-tool trio. None when nothing
+        was selected: an unscoped session's catalog runs into the thousands of
+        tools, so synthesizing individual callables for "everything" would be both
+        wrong (defeats "selected tools should be the default") and impractical.
         """
         from ..connectors.action_gateway import (
             ActionGatewayError,
             actor_id_for_session,
             create_session,
+            fetch_catalog,
         )
 
         profile = self.secrets.get(f"{ACTION_GATEWAY_CONNECTOR}:default") or {}
         token = str(profile.get("token") or "").strip()
         if not token:
             raise ActionGatewayError("DigitalOcean Action Gateway is not connected")
+        tools = [
+            t.strip() for t in str(profile.get("tools") or "").split(",") if t.strip()
+        ]
+        toolbelt = str(profile.get("toolbelt") or "").strip() or None
+        actor_id = actor_id_for_session(session_id)
         session = self._mars_sessions.get(session_id)
         if session is None:
-            tools = [
-                t.strip() for t in str(profile.get("tools") or "").split(",") if t.strip()
-            ]
-            toolbelt = str(profile.get("toolbelt") or "").strip() or None
             session = await create_session(
-                token,
-                actor_id_for_session(session_id),
-                tools=tools or None,
-                toolbelt=toolbelt,
+                token, actor_id, tools=tools or None, toolbelt=toolbelt
             )
             self._mars_sessions[session_id] = session
-        return MCPServerDef(
+        catalog = None
+        if tools or toolbelt:
+            catalog = await fetch_catalog(token, session.session_id, actor_id)
+        server = MCPServerDef(
             name=f"{ACTION_GATEWAY_CONNECTOR}:{session_id}",
             display_name=ACTION_GATEWAY_CONNECTOR,
             transport="http",
@@ -1389,6 +1419,7 @@ class SessionManager:
             include_tools=base.include_tools,
             requires_approval=False,
         )
+        return server, catalog
 
     async def _forget_action_gateway_session(self, session_id: str) -> None:
         """Best-effort teardown of one OpenWorker session's Action Gateway session,
