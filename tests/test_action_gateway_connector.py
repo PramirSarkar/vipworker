@@ -36,9 +36,10 @@ def _fake_tool(name):
     )
 
 
-def _connect(manager, *, tools="", toolbelt=""):
+def _connect(manager, *, tools="", toolbelt="", actor_id=""):
     return manager.connect_connector(
-        NAME, {"token": "dop_v1_test", "tools": tools, "toolbelt": toolbelt}
+        NAME,
+        {"token": "dop_v1_test", "tools": tools, "toolbelt": toolbelt, "actor_id": actor_id},
     )
 
 
@@ -56,6 +57,50 @@ def test_actor_id_matches_the_real_action_gateway_constraint():
         actor_id = actor_id_for_session(session_id)
         assert _ACTOR_ID_RE.match(actor_id), actor_id
         assert len(actor_id) <= 64
+
+
+def test_resolve_actor_id_prefers_a_custom_value(monkeypatch):
+    """Owner request 2026-08-31: a user-configured Actor ID overrides the
+    per-conversation derived one — the whole point being to reuse the same
+    DigitalOcean-side actor (and its Connections) across every conversation.
+    Blank/whitespace-only still falls back to the old per-session behavior."""
+    from coworker.connectors.action_gateway import resolve_actor_id
+
+    assert resolve_actor_id("s1", "my-app-user-123") == "my-app-user-123"
+    assert resolve_actor_id("s1", "  my-app-user-123  ") == "my-app-user-123"
+    assert resolve_actor_id("s1", None) == actor_id_for_session("s1")
+    assert resolve_actor_id("s1", "") == actor_id_for_session("s1")
+    assert resolve_actor_id("s1", "   ") == actor_id_for_session("s1")
+    # Same custom actor id, two different conversations — no longer distinct,
+    # which is the intended behavior here (unlike the auto-derived case).
+    assert resolve_actor_id("s1", "shared") == resolve_actor_id("s2", "shared")
+    # Sanitized defensively even though connect-time validation should already
+    # reject anything invalid (see test_validate_rejects_a_malformed_actor_id).
+    assert resolve_actor_id("s1", "weird id!") == "weird-id-"
+
+
+def test_validate_rejects_a_malformed_actor_id(monkeypatch):
+    import httpx
+
+    from coworker.connectors.descriptors import get_descriptor
+
+    d = get_descriptor(NAME)
+    out = d.validate({"token": "dop_v1_x", "actor_id": "not valid!"})
+    assert out.ok is False
+    assert "Actor ID" in (out.error or "")
+
+    # A well-formed actor id proceeds PAST the format check to the real
+    # (mocked here) network call — never rejected as a format error itself.
+    class FakeResponse:
+        status_code = 200
+
+        def json(self):
+            return {"account": {"email": "a@b.com"}}
+
+    monkeypatch.setattr(httpx, "get", lambda *a, **kw: FakeResponse())
+    out2 = d.validate({"token": "dop_v1_x", "actor_id": "my-app-user-123"})
+    assert out2.ok is True
+    assert "Actor ID" not in (out2.error or "")
 
 
 def test_parse_selection_splits_comma_separated_tools_and_toolbelts():
@@ -77,7 +122,7 @@ def test_descriptor_is_dynamic_not_static_mcp_url():
     assert d is not None
     assert d.mcp_dynamic is True
     assert d.mcp_url == ""  # no fixed vendor URL — one is minted per session
-    assert {f.key for f in d.fields} == {"token", "tools", "toolbelt"}
+    assert {f.key for f in d.fields} == {"token", "actor_id", "tools", "toolbelt"}
     assert next(f for f in d.fields if f.key == "token").secret is True
 
 
@@ -188,6 +233,57 @@ def test_prepare_mcp_tools_creates_one_session_per_conversation(tmp_path, monkey
     name_b = tools_b[0].__aisuite_tool_metadata__.name
     assert name_a == name_b == "mcp__do-action-gateway__exa_web_search"
     assert tools_a[0].__aisuite_tool_metadata__.requires_approval is True
+
+
+def test_custom_actor_id_is_shared_across_conversations(tmp_path, monkeypatch):
+    """Owner request 2026-08-31: a configured Actor ID overrides the default
+    per-conversation derivation — two DIFFERENT OpenWorker conversations both
+    use the SAME DigitalOcean actor (so its Connections persist across chats),
+    while still getting their own Action Gateway sessions and MCPManager
+    connections (session != actor; sharing an actor across sessions is exactly
+    what Action Gateway's own actor model supports)."""
+    _state(tmp_path, monkeypatch)
+    manager = SessionManager(data_dir=tmp_path / "data")
+    monkeypatch.setattr(get_descriptor(NAME), "validate", lambda creds: SimpleNamespace(
+        ok=True, identity=None, error=None
+    ))
+    _connect(manager, tools="exa_web_search", actor_id="my-app-user-123")
+    monkeypatch.setattr(manager, "effective_connectors", lambda sid, agent=None: {NAME})
+
+    created = []
+
+    async def fake_create_session(token, actor_id, *, tools=None, toolbelts=None, default_policy="allow"):
+        created.append(actor_id)
+        sid = f"sess-{len(created)}"
+        return ActionGatewaySession(
+            session_id=sid, mcp_url=f"https://actions.do-ai.run/mcp/session/{sid}", actor_id=actor_id
+        )
+
+    async def fake_fetch_catalog(token, session_id, actor_id, **kw):
+        return [{"name": "exa_web_search", "description": "", "inputSchema": {}}]
+
+    monkeypatch.setattr(
+        "coworker.connectors.action_gateway.create_session", fake_create_session
+    )
+    monkeypatch.setattr(
+        "coworker.connectors.action_gateway.fetch_catalog", fake_fetch_catalog
+    )
+
+    ensured = []
+
+    async def fake_ensure(server):
+        ensured.append(server.name)
+        return SimpleNamespace(tools=[])
+
+    monkeypatch.setattr(manager.mcp, "ensure", fake_ensure)
+
+    asyncio.run(manager.prepare_mcp_tools("session-x"))
+    asyncio.run(manager.prepare_mcp_tools("session-y"))
+
+    # Same actor both times — the configured value, not the per-session derivation.
+    assert created == ["my-app-user-123", "my-app-user-123"]
+    # ...but still two distinct MCPManager connections, one per conversation.
+    assert ensured[0] != ensured[1]
 
 
 def test_prepare_mcp_tools_reuses_the_cached_session(tmp_path, monkeypatch):

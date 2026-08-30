@@ -121,9 +121,22 @@ def _validate_telegram(creds: dict) -> ValidationResult:
 def _validate_action_gateway(creds: dict) -> ValidationResult:
     import httpx
 
+    from .action_gateway import ACTOR_ID_PATTERN
+
     token = (creds.get("token") or "").strip()
     if not token:
         return ValidationResult(False, error="a DigitalOcean API token is required")
+    actor_id = (creds.get("actor_id") or "").strip()
+    if actor_id and not ACTOR_ID_PATTERN.match(actor_id):
+        # Reject clearly at connect time rather than silently mangling a value
+        # the user chose on purpose (e.g. to line up with an id they already use
+        # on DigitalOcean's side) — Action Gateway's own constraint, confirmed
+        # against a live account (owner-hit 2026-08-29).
+        return ValidationResult(
+            False,
+            error="Actor ID may only contain letters, digits, '.', '_', '-' "
+            "(max 64 characters)",
+        )
     # Checked against DigitalOcean's stable public account endpoint, not the Action
     # Gateway's own control plane (whose exact REST shape isn't confirmed against a
     # live service yet — see connectors/action_gateway.py) — any token valid enough
@@ -1496,6 +1509,19 @@ DESCRIPTORS: list[ConnectorDescriptor] = [
                 help="Personal access token used to create Action Gateway sessions.",
             ),
             Field(
+                "actor_id",
+                "Actor ID",
+                secret=False,
+                required=False,
+                help="Optional. Identifies who the agent is acting for on "
+                "DigitalOcean's side. Leave blank and OpenWorker generates one "
+                "per conversation automatically. Set a fixed value to reuse the "
+                "same DigitalOcean-side Connections across every conversation "
+                "instead of starting fresh each time. Letters, digits, '.', "
+                "'_', '-' only (max 64 characters).",
+                placeholder="e.g. my-app-user-123",
+            ),
+            Field(
                 "tools",
                 "Allowed tools",
                 secret=False,
@@ -1506,16 +1532,20 @@ DESCRIPTORS: list[ConnectorDescriptor] = [
             ),
             Field(
                 "toolbelt",
-                "Toolbelt reference",
+                "Toolbelt reference(s)",
                 secret=False,
                 required=False,
-                help="Optional pinned toolbelt, e.g. my-toolbelt@1.",
+                help="Optional comma-separated pinned toolbelt(s), e.g. "
+                "my-toolbelt@1, other-toolbelt@2.",
             ),
         ],
         instructions=[
             "Create a DigitalOcean API token with Action Gateway access and paste "
             "it below.",
-            "Optionally list specific tools to allow, or a version-pinned toolbelt.",
+            "Optionally set a fixed Actor ID to reuse DigitalOcean-side "
+            "Connections across every conversation.",
+            "Optionally list specific tools to allow, or one or more "
+            "version-pinned toolbelts.",
             "OpenWorker creates a fresh, isolated Action Gateway session per "
             "conversation and keeps approval prompts local — no separate approval "
             "flow to configure.",

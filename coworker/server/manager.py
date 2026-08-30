@@ -1375,6 +1375,14 @@ class SessionManager:
         keeps tool naming and the approval-catalog lookup on the stable name, so the
         session id itself never reaches the model.
 
+        The actor id is normally derived from `session_id` (one actor per
+        conversation), but a user-configured custom actor id (see
+        `resolve_actor_id`) overrides that — every conversation then shares one
+        DigitalOcean-side actor identity, which is the point (persisting
+        Connections across conversations), not a lifecycle bug: MCPManager
+        still caches one connection per OpenWorker `session_id` regardless, so
+        multiple conversations under one actor still get their own sessions.
+
         The second return value is the session's real tool catalog (see
         connectors/action_gateway.py's module docstring for why the generic MCP
         connection alone can never see it) — populated only when the user actually
@@ -1386,10 +1394,10 @@ class SessionManager:
         """
         from ..connectors.action_gateway import (
             ActionGatewayError,
-            actor_id_for_session,
             create_session,
             fetch_catalog,
             parse_selection,
+            resolve_actor_id,
         )
 
         profile = self.secrets.get(f"{ACTION_GATEWAY_CONNECTOR}:default") or {}
@@ -1397,7 +1405,7 @@ class SessionManager:
         if not token:
             raise ActionGatewayError("DigitalOcean Action Gateway is not connected")
         tools, toolbelts = parse_selection(profile)
-        actor_id = actor_id_for_session(session_id)
+        actor_id = resolve_actor_id(session_id, profile.get("actor_id"))
         session = self._mars_sessions.get(session_id)
         if session is None:
             session = await create_session(
@@ -1457,6 +1465,7 @@ class SessionManager:
             destroy_session,
             fetch_catalog,
             parse_selection,
+            resolve_actor_id,
         )
 
         profile = self.secrets.get(f"{ACTION_GATEWAY_CONNECTOR}:default") or {}
@@ -1469,7 +1478,10 @@ class SessionManager:
             # boundary, and that catalog can run into the thousands (see the
             # module docstring); there is nothing bounded to preview.
             return {"ok": True, "tools": [], "unrestricted": True}
-        actor_id = "openworker-preview"
+        # A custom actor id (if configured) is what a real session would use
+        # too, so the preview reflects the same actor's Connections/history —
+        # falls back to a stable, non-conversation "preview" identity otherwise.
+        actor_id = resolve_actor_id("preview", profile.get("actor_id"))
         session = None
         try:
             session = await create_session(
