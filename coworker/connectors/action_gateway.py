@@ -69,10 +69,16 @@ class ActionGatewaySession:
 
 _ACTOR_ID_MAX = 64
 _ACTOR_ID_BAD_CHAR = re.compile(r"[^A-Za-z0-9._-]")
+ACTOR_ID_PATTERN = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+
+
+def _sanitize_actor_id(value: str) -> str:
+    return _ACTOR_ID_BAD_CHAR.sub("-", value)[:_ACTOR_ID_MAX]
 
 
 def actor_id_for_session(session_id: str) -> str:
-    """Deterministic, server-generated actor id for one OpenWorker conversation.
+    """Deterministic, server-generated actor id for one OpenWorker conversation —
+    the DEFAULT when the user hasn't configured a custom one (see `resolve_actor_id`).
 
     Never derived from model output or accepted from the client — the integration
     plan's actor-isolation requirement depends on this being a value only OpenWorker's
@@ -85,8 +91,26 @@ def actor_id_for_session(session_id: str) -> str:
     length-capped defensively, since nothing else in this codebase constrains
     `session_id`'s charset today.
     """
-    raw = f"openworker-{session_id}"
-    return _ACTOR_ID_BAD_CHAR.sub("-", raw)[:_ACTOR_ID_MAX]
+    return _sanitize_actor_id(f"openworker-{session_id}")
+
+
+def resolve_actor_id(session_id: str, custom_actor_id: Optional[str]) -> str:
+    """The actor id to use for one OpenWorker conversation's Action Gateway session.
+
+    A user-configured custom actor id (owner request 2026-08-31) takes priority —
+    this is the intended way to make DigitalOcean-side Connections and Actor
+    history (see the partner guide's "What are Actors?") persist across every
+    OpenWorker conversation under one stable identity, rather than each new
+    conversation getting a fresh, never-seen-before actor. Falls back to the
+    per-conversation derived id when left blank. Sanitized defensively either
+    way — the custom value is also format-validated at connect time
+    (connectors/descriptors.py), but nothing stops the stored profile from
+    being hand-edited afterward.
+    """
+    custom = (custom_actor_id or "").strip()
+    if custom:
+        return _sanitize_actor_id(custom)
+    return actor_id_for_session(session_id)
 
 
 def _split_csv(value: Any) -> list[str]:
